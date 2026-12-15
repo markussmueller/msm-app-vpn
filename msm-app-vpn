@@ -5,14 +5,19 @@ How: sing-box runs as a root LaunchDaemon with a TUN device. One routing rule ma
 their path on disk and sends them to a userspace WireGuard link to NordVPN; everything else goes out the
 normal connection untouched. The NordVPN app itself stays disconnected.
 
-Commands (no admin rights): render, test-link, status, doctor
+Commands (no admin rights): render, test-link, status [--json | --line], doctor, on, off, print-jobs
 Commands (ask for the admin password through sudo): install, uninstall, restart
+
+`off` and `on` need no password: they only create or remove one flag file in a folder the installing user
+owns. A second root job (msm.app-vpn-switch) watches that folder and stops or starts the VPN job to match.
 """
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,6 +35,13 @@ ROOT_PUBLIC = ROOT_DIR + "/installed.json"   # no secrets: apps, servers, hashes
 LOG_DIR = "/Library/Logs/msm-app-vpn"
 LOG = LOG_DIR + "/sing-box.log"
 PLIST = "/Library/LaunchDaemons/%s.plist" % LABEL
+# The password-free switch: the user creates or removes FLAG; the root job SWITCH_LABEL makes the VPN job follow.
+SWITCH_LABEL = "msm.app-vpn-switch"
+SWITCH_PLIST = "/Library/LaunchDaemons/%s.plist" % SWITCH_LABEL
+SWITCH_SCRIPT = ROOT_DIR + "/bin/msm-app-vpn-switch"
+SWITCH_DIR = ROOT_DIR + "/switch"   # owned by the installing user, mode 755; nothing else in it is read
+FLAG = SWITCH_DIR + "/off"
+SWITCH_WAIT = 20   # seconds `on` and `off` wait for the job to follow
 SETTINGS = os.path.expanduser("~/.config/msm-app-vpn/settings.json")
 TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
 API = "https://api.nordvpn.com/v1"
@@ -227,6 +239,106 @@ def sha256(path):
     return subprocess.run(["/usr/bin/shasum", "-a", "256", path], capture_output=True, text=True).stdout.split()[0]
 
 
+def daemon_plist():
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array>
+    <string>%s</string><string>run</string><string>-c</string><string>%s</string><string>-D</string><string>%s/state</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (LABEL, ROOT_BIN, ROOT_CONFIG, ROOT_DIR, LOG, LOG)
+
+
+def switch_plist():
+    """Runs the switch script at load (so the state follows the flag after a restart), on every change of the
+    flag folder, and every 5 minutes as a safety net for a missed event."""
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>%s</string></array>
+  <key>WatchPaths</key><array><string>%s</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>StandardOutPath</key><string>%s/switch.log</string>
+  <key>StandardErrorPath</key><string>%s/switch.log</string>
+</dict></plist>
+""" % (SWITCH_LABEL, SWITCH_SCRIPT, SWITCH_DIR, LOG_DIR, LOG_DIR)
+
+
+def switch_script(flag=FLAG, plist=PLIST, label=LABEL, launchctl="/bin/launchctl"):
+    """The root switch, as /bin/sh. Everything it uses is fixed in the text at install; it reads nothing from the
+    user's folder but whether `flag` is a regular file (a symlink, folder or anything else counts as absent).
+    It always converges to the flag's state, so a missed or merged launchd event never leaves the wrong state.
+    The arguments exist for the test, which runs it against a temporary folder and a fake launchctl."""
+    if not re.match(r"^[A-Za-z0-9.-]+$", label):
+        raise Stop("unsafe label for the switch script: %r" % label)
+    for v in (flag, plist, launchctl):
+        if not v.startswith("/") or re.search(r"['\\\n$`\"]", v):
+            raise Stop("unsafe path for the switch script: %r" % v)
+    return """#!/bin/sh
+# msm-app-vpn switch (installed by msm-app-vpn, root-owned; do not edit, `msm-app-vpn doctor` checks its hash).
+# While FLAG is a regular file the VPN job is booted out and disabled, so it stays off after a restart;
+# otherwise it is enabled and started. Nothing else is read from the flag's folder.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+FLAG='%s'
+PLIST='%s'
+SERVICE='system/%s'
+LAUNCHCTL='%s'
+
+want() { if [ -f "$FLAG" ] && [ ! -L "$FLAG" ]; then echo off; else echo on; fi; }
+loaded() { "$LAUNCHCTL" print "$SERVICE" >/dev/null 2>&1; }
+
+converge() {
+  if [ "$1" = off ]; then
+    if loaded; then
+      "$LAUNCHCTL" disable "$SERVICE"
+      "$LAUNCHCTL" bootout "$SERVICE" && echo "$(date '+%%F %%T') switched off"
+    fi
+  else
+    if ! loaded && [ -f "$PLIST" ] && [ ! -L "$PLIST" ]; then
+      "$LAUNCHCTL" enable "$SERVICE"
+      "$LAUNCHCTL" bootstrap system "$PLIST" && echo "$(date '+%%F %%T') switched on"
+    fi
+  fi
+}
+
+# Act, then look again: a flip during the slow bootout or bootstrap is caught here, not left to the next event.
+n=0
+state=$(want)
+while [ $n -lt 5 ]; do
+  converge "$state"
+  now=$(want)
+  [ "$now" = "$state" ] && exit 0
+  state=$now
+  n=$((n + 1))
+done
+exit 0
+""" % (flag, plist, label, launchctl)
+
+
+def lstat_kind(path):
+    """'file', 'absent' or 'other' (a symlink, folder, ...), without following a symlink."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    return "file" if stat.S_ISREG(st.st_mode) else "other"
+
+
+def switch_installed(info):
+    return bool(info.get("switch_uid")) and os.path.exists(SWITCH_PLIST) and os.path.isdir(SWITCH_DIR)
+
+
 # ---- commands without admin rights
 
 def cmd_render(args):
@@ -273,33 +385,148 @@ def daemon_running():
     return r.returncode == 0 and re.search(r"state = running", r.stdout) is not None
 
 
+def daemon_loaded():
+    return subprocess.run(["/bin/launchctl", "print", "system/" + LABEL], capture_output=True).returncode == 0
+
+
 def matching_processes(apps):
     out = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True).stdout.splitlines()
     return {a: sum(1 for p in out if p.startswith(a + "/")) for a in apps}
 
 
-def cmd_status(args):
+def app_names(apps):
+    return [re.sub(r"\.app$", "", os.path.basename(a)) for a in apps]
+
+
+def gather():
+    """Everything `status` reports, as data. state: on | off | broken | not-installed."""
     if not os.path.exists(ROOT_PUBLIC):
+        return {"state": "not-installed", "line": "Not installed", "problem": "not installed"}
+    info = json.load(open(ROOT_PUBLIC))
+    switched_off = lstat_kind(FLAG) == "file"
+    loaded = daemon_loaded()
+    running = loaded and daemon_running()
+    here_ip, here_loc = trace()
+    vpn_ip, vpn_loc = ("", "")
+    if running and os.path.exists(ROOT_PROBE):
+        vpn_ip, vpn_loc = trace(probe=True)
+    v4 = subprocess.run(["/usr/bin/curl", "-4", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", TRACE],
+                        capture_output=True, text=True).stdout.strip() == "200"
+    country = info["country"]
+    names = app_names(info["apps"])
+    problem = None
+    if not v4:
+        problem = "IPv4 on the normal line fails"
+    elif here_loc == country and info.get("home_country") != country:
+        problem = "the normal line also exits in %s. Another VPN on?" % here_loc
+    elif switched_off and loaded:
+        problem = "still on after switching off"
+    elif not switched_off and not running:
+        problem = "the job is not running"
+    elif not switched_off and not vpn_loc:
+        problem = "no answer through the VPN"
+    elif not switched_off and vpn_loc != country:
+        problem = "chosen apps exit in %s, not %s" % (vpn_loc, country)
+    elif not switched_off and (not here_ip or here_ip == vpn_ip):
+        problem = "the normal line is not separate"
+    if problem:
+        state, line = "broken", "Problem · " + problem
+    elif switched_off:
+        state, line = "off", "Off · all apps on the normal line"
+    else:
+        state, line = "on", "On · %s exit in %s" % (", ".join(names), country)
+    return {
+        "state": state, "line": line, "problem": problem, "switched_off": switched_off,
+        "switch": switch_installed(info), "running": running, "apps": names, "app_paths": info["apps"],
+        "country": country, "chosen_apps": {"ip": vpn_ip, "loc": vpn_loc},
+        "normal_line": {"ip": here_ip, "loc": here_loc}, "ipv4_ok": v4,
+        "processes": {os.path.basename(a): n for a, n in matching_processes(info["apps"]).items()},
+    }
+
+
+def cmd_status(args):
+    g = gather()
+    ok = g["state"] in ("on", "off")
+    if "--json" in args:
+        say(json.dumps(g, indent=2))
+        return 0 if ok else 1
+    if "--line" in args:
+        say(g["line"])
+        return 0 if ok else 1
+    if g["state"] == "not-installed":
         say("not installed")
         return 1
-    info = json.load(open(ROOT_PUBLIC))
-    running = daemon_running()
-    say("daemon: %s" % ("running" if running else "NOT running (chosen apps use the normal line)"))
-    here_ip, here_loc = trace()
-    say("everything else: ip=%s loc=%s" % (here_ip or "-", here_loc or "-"))
-    vpn_ip, vpn_loc = trace(probe=True) if os.path.exists(ROOT_PROBE) else ("", "")
-    say("chosen apps:     ip=%s loc=%s" % (vpn_ip or "-", vpn_loc or "-"))
-    for app, n in matching_processes(info["apps"]).items():
-        say("  %s: %s" % (os.path.basename(app), "%d running process(es) match the rule" % n if n else "not running"))
-    v4 = subprocess.run(["/usr/bin/curl", "-4", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", TRACE],
-                        capture_output=True, text=True).stdout.strip()
-    say("everything else, IPv4 TCP: %s" % ("works" if v4 == "200" else "FAILS"))
-    ok = running and vpn_loc == info["country"] and here_ip and here_ip != vpn_ip and v4 == "200"
-    if here_loc == info["country"] and info.get("home_country") != info["country"]:
-        say("warning: the normal line also exits in %s. Is the NordVPN app (or another VPN) connected?" % here_loc)
-        ok = False
+    if g["switched_off"]:
+        say("daemon: %s" % ("off (switched off)" if not g["running"] else "still running after switching off"))
+    else:
+        say("daemon: %s" % ("running" if g["running"] else "NOT running (chosen apps use the normal line)"))
+    say("everything else: ip=%s loc=%s" % (g["normal_line"]["ip"] or "-", g["normal_line"]["loc"] or "-"))
+    say("chosen apps:     ip=%s loc=%s" % (g["chosen_apps"]["ip"] or "-", g["chosen_apps"]["loc"] or "-")
+        if not g["switched_off"] else "chosen apps:     on the normal line (switched off)")
+    for app, n in g["processes"].items():
+        say("  %s: %s" % (app, "%d running process(es) match the rule" % n if n else "not running"))
+    say("everything else, IPv4 TCP: %s" % ("works" if g["ipv4_ok"] else "FAILS"))
+    if g["problem"] and "Another VPN" in g["problem"]:
+        say("warning: the normal line also exits in %s. Is the NordVPN app (or another VPN) connected?"
+            % g["normal_line"]["loc"])
+    if not g["switch"]:
+        say("switch: not installed. Run msm-app-vpn install once to add on and off")
     say("ok" if ok else "NOT ok")
     return 0 if ok else 1
+
+
+def switch(off):
+    """`off` creates the flag, `on` removes it; the root switch job does the rest. Waits for it to follow."""
+    if not os.path.exists(ROOT_PUBLIC):
+        raise Stop("not installed")
+    info = json.load(open(ROOT_PUBLIC))
+    if not switch_installed(info):
+        say("The switch is not installed yet: run msm-app-vpn install once to add it")
+        return 1
+    st = os.lstat(SWITCH_DIR)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise Stop("%s is not your folder: run msm-app-vpn install again" % SWITCH_DIR)
+    kind = lstat_kind(FLAG)
+    if kind == "other":
+        if os.path.islink(FLAG):
+            os.unlink(FLAG)
+        else:
+            raise Stop("%s is not a file: remove it, then try again" % FLAG)
+    if off and lstat_kind(FLAG) == "absent":
+        fd = os.open(FLAG, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        os.close(fd)
+    elif not off and lstat_kind(FLAG) == "file":
+        os.unlink(FLAG)
+    deadline = time.time() + SWITCH_WAIT
+    if off:
+        while time.time() < deadline and daemon_loaded():
+            time.sleep(0.5)
+        if daemon_loaded():
+            say("Still on after %d s: see msm-app-vpn status and %s/switch.log" % (SWITCH_WAIT, LOG_DIR))
+            return 1
+        say("Off: all apps use the normal line, also after a restart")
+        return 0
+    names = ", ".join(app_names(info["apps"]))
+    while time.time() < deadline:
+        if daemon_running():
+            _, loc = trace(probe=True, timeout=max(3, int(deadline - time.time())))
+            if loc == info["country"]:
+                say("On: %s exit in %s" % (names, loc))
+                return 0
+        time.sleep(1)
+    say("Not on after %d s: see msm-app-vpn status" % SWITCH_WAIT)
+    return 1
+
+
+def cmd_print_jobs(args):
+    """Writes the two launchd jobs and the switch script as install would, into a folder, for checking (plutil)."""
+    if not args:
+        raise Stop("usage: msm-app-vpn print-jobs <folder>")
+    for name, text in (("%s.plist" % LABEL, daemon_plist()), ("%s.plist" % SWITCH_LABEL, switch_plist()),
+                       ("msm-app-vpn-switch", switch_script())):
+        with open(os.path.join(args[0], name), "w") as f:
+            f.write(text)
+        say(os.path.join(args[0], name))
 
 
 def cmd_doctor(args):
@@ -313,9 +540,22 @@ def cmd_doctor(args):
             continue   # root-only; its owner and mode are checked below
         if not os.path.exists(path) or sha256(path) != want:
             bad.append("changed since install: %s" % path)
-    for path, mode in ((ROOT_DIR, 0o755), (ROOT_DIR + "/bin", 0o755), (ROOT_BIN, 0o755), (ROOT_CONFIG, 0o600), (PLIST, 0o644)):
-        st = os.stat(path) if os.path.exists(path) else None
-        if not st or st.st_uid != 0 or (st.st_mode & 0o777) != mode:
+    root_files = [(ROOT_DIR, 0o755), (ROOT_DIR + "/bin", 0o755), (ROOT_BIN, 0o755), (ROOT_CONFIG, 0o600), (PLIST, 0o644)]
+    if info.get("switch_uid"):
+        root_files += [(SWITCH_SCRIPT, 0o755), (SWITCH_PLIST, 0o644)]
+        st = os.lstat(SWITCH_DIR) if os.path.lexists(SWITCH_DIR) else None
+        if not st or not stat.S_ISDIR(st.st_mode) or st.st_uid != info["switch_uid"] or (st.st_mode & 0o777) != 0o755:
+            bad.append("owner or mode wrong: %s" % SWITCH_DIR)
+        if lstat_kind(FLAG) == "other":
+            bad.append("%s is not a plain file: the switch treats it as on" % FLAG)
+        if subprocess.run(["/bin/launchctl", "print", "system/" + SWITCH_LABEL], capture_output=True).returncode:
+            bad.append("the switch job %s is not loaded" % SWITCH_LABEL)
+        say("switch: %s" % ("off (switched off)" if lstat_kind(FLAG) == "file" else "on"))
+    else:
+        say("switch: not installed. Run msm-app-vpn install once to add on and off")
+    for path, mode in root_files:
+        st = os.lstat(path) if os.path.lexists(path) else None
+        if not st or st.st_uid != 0 or (st.st_mode & 0o777) != mode or stat.S_ISLNK(st.st_mode):
             bad.append("owner or mode wrong: %s" % path)
     if has_global_ipv6() and not info.get("ipv6"):
         bad.append("this Mac now has IPv6 but the install was made without it: reinstall, or the chosen apps can leak over IPv6")
@@ -354,7 +594,7 @@ def cmd_install(args):
         check_config(binary, os.path.join(stage, "config.json"))
         write_private(os.path.join(stage, "installed.json"), json.dumps({
             "apps": s["apps"], "country": s["country"].upper(), "home_country": home_loc, "ipv6": ipv6,
-            "servers": [x["hostname"] for x in srvs], "sing_box_source": binary,
+            "servers": [x["hostname"] for x in srvs], "sing_box_source": binary, "switch_uid": os.getuid(),
             "installed": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
         say("apps: " + ", ".join(os.path.basename(a) for a in s["apps"]))
         say("servers: " + ", ".join(x["hostname"] for x in srvs))
@@ -384,13 +624,39 @@ def launchctl(*args):
     return subprocess.run(["/bin/launchctl"] + list(args), capture_output=True, text=True)
 
 
+def valid_switch_uid(uid):
+    """The installing user: an integer uid of a real account that is not root (and is who ran sudo)."""
+    if not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
+        raise Stop("switch_uid must be the uid of a user that is not root")
+    try:
+        pwd.getpwuid(uid)
+    except KeyError:
+        raise Stop("no user with uid %d" % uid)
+    sudo_uid = os.environ.get("SUDO_UID")
+    if sudo_uid is not None and sudo_uid != str(uid):
+        raise Stop("switch_uid %d is not the user who ran sudo" % uid)
+    return uid
+
+
+def write_root(path, text, mode):
+    with open(path + ".new", "w") as f:
+        f.write(text)
+    os.chown(path + ".new", 0, 0)
+    os.chmod(path + ".new", mode)
+    os.replace(path + ".new", path)
+
+
 def cmd_root_install(args):
     root_only()
     stage = args[0]
     info = json.load(open(os.path.join(stage, "installed.json")))
     json.load(open(os.path.join(stage, "config.json")))
+    uid = valid_switch_uid(info.get("switch_uid"))
+    launchctl("bootout", "system/" + SWITCH_LABEL)   # first, or it would start the VPN job again below
     launchctl("bootout", "system/" + LABEL)
     for d in (ROOT_DIR, ROOT_DIR + "/bin", ROOT_DIR + "/state", LOG_DIR):
+        if os.path.islink(d):
+            os.unlink(d)
         os.makedirs(d, exist_ok=True)
         os.chown(d, 0, 0)
         os.chmod(d, 0o755)
@@ -402,51 +668,57 @@ def cmd_root_install(args):
         os.chmod(tmp, mode)
         os.replace(tmp, dst)
     check_config(ROOT_BIN, ROOT_CONFIG)
-    plist = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>%s</string>
-  <key>ProgramArguments</key><array>
-    <string>%s</string><string>run</string><string>-c</string><string>%s</string><string>-D</string><string>%s/state</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>%s</string>
-  <key>StandardErrorPath</key><string>%s</string>
-</dict></plist>
-""" % (LABEL, ROOT_BIN, ROOT_CONFIG, ROOT_DIR, LOG, LOG)
-    with open(PLIST + ".new", "w") as f:
-        f.write(plist)
-    os.chown(PLIST + ".new", 0, 0)
-    os.chmod(PLIST + ".new", 0o644)
-    os.replace(PLIST + ".new", PLIST)
+    write_root(PLIST, daemon_plist(), 0o644)
+    # The switch: its folder belongs to the user (only they create or remove the flag); script and job to root.
+    # An install switches the VPN on: the flag goes.
+    if os.path.lexists(SWITCH_DIR) and not stat.S_ISDIR(os.lstat(SWITCH_DIR).st_mode):
+        os.unlink(SWITCH_DIR)
+    os.makedirs(SWITCH_DIR, exist_ok=True)
+    os.chown(SWITCH_DIR, uid, pwd.getpwuid(uid).pw_gid, follow_symlinks=False)
+    os.chmod(SWITCH_DIR, 0o755)
+    if os.path.lexists(FLAG):
+        if os.path.isdir(FLAG) and not os.path.islink(FLAG):
+            shutil.rmtree(FLAG)
+        else:
+            os.unlink(FLAG)
+    write_root(SWITCH_SCRIPT, switch_script(), 0o755)
+    write_root(SWITCH_PLIST, switch_plist(), 0o644)
     open(LOG, "a").close()
     os.chmod(LOG, 0o644)
-    info["sha256"] = {p: sha256(p) for p in (ROOT_BIN, ROOT_PROBE, ROOT_CONFIG, PLIST)}
+    open(LOG_DIR + "/switch.log", "a").close()
+    os.chmod(LOG_DIR + "/switch.log", 0o644)
+    info["sha256"] = {p: sha256(p) for p in (ROOT_BIN, ROOT_PROBE, ROOT_CONFIG, PLIST, SWITCH_SCRIPT, SWITCH_PLIST)}
     with open(ROOT_PUBLIC + ".new", "w") as f:
         json.dump(info, f, indent=2)
     os.chmod(ROOT_PUBLIC + ".new", 0o644)
     os.replace(ROOT_PUBLIC + ".new", ROOT_PUBLIC)
+    launchctl("enable", "system/" + LABEL)   # an earlier `off` disabled it
     r = launchctl("bootstrap", "system", PLIST)
     if r.returncode:
         raise Stop("launchctl bootstrap failed: %s" % r.stderr.strip())
-    say("installed and started: %s" % LABEL)
+    r = launchctl("bootstrap", "system", SWITCH_PLIST)
+    if r.returncode:
+        raise Stop("launchctl bootstrap of the switch failed: %s" % r.stderr.strip())
+    say("installed and started: %s and %s" % (LABEL, SWITCH_LABEL))
 
 
 def cmd_root_uninstall(args):
     root_only()
+    launchctl("bootout", "system/" + SWITCH_LABEL)   # first, or it could start the VPN job again
     launchctl("bootout", "system/" + LABEL)
-    for p in (PLIST,):
-        if os.path.exists(p):
+    launchctl("enable", "system/" + LABEL)   # leave no «disabled» note behind in launchd
+    for p in (PLIST, SWITCH_PLIST):
+        if os.path.lexists(p):
             os.remove(p)
     shutil.rmtree(ROOT_DIR, ignore_errors=True)
     shutil.rmtree(LOG_DIR, ignore_errors=True)
-    say("removed: the background job, its files and its log")
+    say("removed: both background jobs, their files and the log")
 
 
 def cmd_root_restart(args):
     root_only()
+    if lstat_kind(FLAG) == "file":
+        raise Stop("switched off: msm-app-vpn on starts it")
     r = launchctl("kickstart", "-k", "system/" + LABEL)
     if r.returncode:
         raise Stop("launchctl kickstart failed: %s" % r.stderr.strip())
@@ -455,6 +727,7 @@ def cmd_root_restart(args):
 
 COMMANDS = {
     "render": cmd_render, "test-link": cmd_test_link, "status": cmd_status, "doctor": cmd_doctor,
+    "on": lambda a: switch(off=False), "off": lambda a: switch(off=True), "print-jobs": cmd_print_jobs,
     "install": cmd_install,
     "uninstall": lambda a: sudo_self("_root-uninstall"),
     "restart": lambda a: sudo_self("_root-restart"),
@@ -464,7 +737,8 @@ COMMANDS = {
 
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
-        say("usage: %s render | test-link | install | status | doctor | restart | uninstall" % NAME)
+        say("usage: %s render | test-link | install | status [--json | --line] | on | off | doctor | restart | "
+            "uninstall | print-jobs <folder>" % NAME)
         return 64
     try:
         return COMMANDS[sys.argv[1]](sys.argv[2:]) or 0

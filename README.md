@@ -8,6 +8,8 @@ NordVPN's Mac app is all or nothing: connected, the whole Mac goes through the V
 msm-app-vpn test-link    # prove the NordVPN link works (no admin rights)
 msm-app-vpn install      # start the background job (asks for your password once)
 msm-app-vpn status       # where do the chosen apps and the rest exit?
+msm-app-vpn off          # all apps on the normal line (no password)
+msm-app-vpn on           # the chosen apps through NordVPN again
 ```
 
 It is not made by or affiliated with NordVPN.
@@ -120,7 +122,7 @@ Disconnect the NordVPN app, then:
 msm-app-vpn install
 ```
 
-The script fetches the servers, writes and checks the sing-box config, then asks for your password once through `sudo` to install the background job. After that it runs `status`, and tries again for a little while if the link is not up yet. If the check never does not pass, it removes the background job again, so a failed install never leaves your network half broken.
+The script fetches the servers, writes and checks the sing-box config, then asks for your password once through `sudo` to install the background jobs. After that it runs `status`, and tries again for a little while if the link is not up yet. If the check never passes, it removes the background jobs again, so a failed install never leaves your network half broken.
 
 Quit and reopen the chosen apps once, so their connections start fresh through the new route.
 
@@ -136,21 +138,43 @@ Shows whether the job is running, where the rest of the Mac exits, where the cho
 msm-app-vpn doctor
 ```
 
-Checks the installed files: the binaries and the launchd job still match the sha256 hashes taken at install, owners and modes are right, the NordVPN app is not connected, and the Mac did not gain IPv6 since the install. It also prints the last lines of the log.
+Checks the installed files: the binaries, the launchd jobs and the switch script still match the sha256 hashes taken at install, owners and modes are right (the switch folder belongs to you), the NordVPN app is not connected, and the Mac did not gain IPv6 since the install. It also prints the last lines of the log.
 
 ```bash
 msm-app-vpn render
 ```
 
-Prints the sing-box config the script would install, with the key replaced by `PRIVATE-KEY-NOT-SHOWN`.
+Prints the sing-box config the script would install, with the key replaced by `PRIVATE-KEY-NOT-SHOWN`. `msm-app-vpn print-jobs <folder>` writes the two launchd jobs and the switch script there, as `install` would, so you can read them first.
+
+The tests for the switch script run without admin rights, against a temporary folder and a fake `launchctl`: `/usr/bin/python3 -m unittest discover -s tests`.
+
+## Switch it off and on
+
+```bash
+msm-app-vpn off    # Off: all apps use the normal line, also after a restart
+msm-app-vpn on     # On: ChatGPT exit in US
+```
+
+Neither needs your password. **Off** means every app, the chosen ones included, uses your normal connection, and it stays off after a restart until you switch it on again. **On** starts the background job again. Each waits until the change has happened (at most 20 seconds) and says so in one line.
+
+How it works without a password: `install` adds a second root job, `msm.app-vpn-switch`, and a folder that belongs to you, `/Library/Application Support/msm-app-vpn/switch/`. `off` puts an empty file called `off` in that folder; `on` removes it. Whenever the folder changes (and at startup, and every five minutes as a safety net), the switch job stops and disables the VPN job while that file exists, or enables and starts it while it does not. That is all it can do: it reads nothing but whether that one path is a plain file, and it ignores symlinks and folders. Its script and job are root-owned, and `doctor` checks their hashes.
+
+For a menu bar switch or a script, `status` has two short forms:
+
+```bash
+msm-app-vpn status --line   # On · ChatGPT exit in US  /  Off · all apps on the normal line  /  Problem · …
+msm-app-vpn status --json   # state (on, off, broken, not-installed), apps, country, where each side exits, IPv4
+```
+
+Both exit 0 when it is on and working, or deliberately off with the normal line working. If you installed before the switch existed, `on` and `off` say «run msm-app-vpn install once to add it».
 
 ## Change or remove
 
 - **Other apps, another country, another key:** edit the settings and run `msm-app-vpn install` again. It replaces the running setup.
 - **Restart the job** with the same config: `msm-app-vpn restart`.
-- **Remove everything** the install created: `msm-app-vpn uninstall`. Your settings and key file in `~/.config/msm-app-vpn` stay.
+- **Remove everything** the install created, both jobs included: `msm-app-vpn uninstall`. Your settings and key file in `~/.config/msm-app-vpn` stay.
 
-Each of these interrupts the Mac's network for a moment while the TUN device comes up or goes away.
+Each of these, and `on` and `off`, interrupts the Mac's network for a moment while the TUN device comes up or goes away. `install` always switches it on.
 
 ## Safety notes
 
@@ -163,7 +187,7 @@ Each of these interrupts the Mac's network for a moment while the TUN device com
 ## Limits
 
 - **If the VPN link drops, the chosen apps go offline.** While the job runs, they never fall back to your normal line.
-- **If the job itself is stopped, the chosen apps use your normal line.** macOS can only block one app's traffic with a signed network extension, which this is not.
+- **If the job itself is stopped (or switched off), the chosen apps use your normal line.** macOS can only block one app's traffic with a signed network extension, which this is not.
 - **DNS lookups use your normal resolver**, also for the chosen apps. Only the connections go through the VPN.
 - **No IPv6 for the chosen apps.** NordVPN's WireGuard servers are IPv4 only, so sing-box refuses IPv6 for the chosen apps and they fall back to IPv4. The rest of the Mac keeps IPv6.
 - **Only processes inside the bundle match.** If an app hands work to a system service (for example, an app built on the system's WebKit loads pages through Apple's WebKit networking process), that traffic goes the normal way.
@@ -192,12 +216,16 @@ Each of these interrupts the Mac's network for a moment while the TUN device com
 | `~/.config/msm-app-vpn/settings.json` | your settings (you write it) | you |
 | `~/.config/msm-app-vpn/private-key` | the key, if you use `key_file` | you, 600 |
 | `/Library/LaunchDaemons/msm.app-vpn.plist` | the background job | root, 644 |
+| `/Library/LaunchDaemons/msm.app-vpn-switch.plist` | the switch job behind `on` and `off` | root, 644 |
+| `/Library/Application Support/msm-app-vpn/bin/msm-app-vpn-switch` | the switch script that job runs | root, 755 |
+| `/Library/Application Support/msm-app-vpn/switch/` | the switch folder; holds the file `off` while switched off | you, 755 |
 | `/Library/Application Support/msm-app-vpn/bin/sing-box` | the copy of sing-box the job runs | root, 755 |
 | `/Library/Application Support/msm-app-vpn/bin/msm-app-vpn-probe` | a second copy, used by `status` to test as a chosen app | root, 755 |
 | `/Library/Application Support/msm-app-vpn/config.json` | the sing-box config, with the key | root, 600 |
 | `/Library/Application Support/msm-app-vpn/installed.json` | apps, country, servers, hashes; no secrets | root, 644 |
 | `/Library/Application Support/msm-app-vpn/state/` | sing-box's working folder | root |
 | `/Library/Logs/msm-app-vpn/sing-box.log` | the log | root, 644 |
+| `/Library/Logs/msm-app-vpn/switch.log` | one line per switch | root, 644 |
 
 `msm` in the names is the author's initials.
 
