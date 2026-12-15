@@ -33,7 +33,9 @@ PLIST = "/Library/LaunchDaemons/%s.plist" % LABEL
 SETTINGS = os.path.expanduser("~/.config/msm-app-vpn/settings.json")
 TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
 API = "https://api.nordvpn.com/v1"
-TUN4 = "172.19.0.1/30"
+# Must lie outside EXCLUDE4: the TCP stack answers from the second address of this subnet, and an
+# excluded subnet sends those answers out the normal line, so every IPv4 TCP connection stalls.
+TUN4 = "198.18.0.1/30"
 TUN6 = "fdfe:dcba:9876::1/126"
 # Never enters the tunnel device at all: home network, Tailscale, link-local, multicast.
 EXCLUDE4 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4"]
@@ -289,7 +291,10 @@ def cmd_status(args):
     say("chosen apps:     ip=%s loc=%s" % (vpn_ip or "-", vpn_loc or "-"))
     for app, n in matching_processes(info["apps"]).items():
         say("  %s: %s" % (os.path.basename(app), "%d running process(es) match the rule" % n if n else "not running"))
-    ok = running and vpn_loc == info["country"] and here_ip and here_ip != vpn_ip
+    v4 = subprocess.run(["/usr/bin/curl", "-4", "-s", "-m", "8", "-o", "/dev/null", "-w", "%{http_code}", TRACE],
+                        capture_output=True, text=True).stdout.strip()
+    say("everything else, IPv4 TCP: %s" % ("works" if v4 == "200" else "FAILS"))
+    ok = running and vpn_loc == info["country"] and here_ip and here_ip != vpn_ip and v4 == "200"
     if here_loc == info["country"] and info.get("home_country") != info["country"]:
         say("warning: the normal line also exits in %s. Is the NordVPN app (or another VPN) connected?" % here_loc)
         ok = False
@@ -364,6 +369,9 @@ def cmd_install(args):
         if cmd_status([]) == 0:
             return 0
         say("… waiting for the link")
+    # Never leave a half-working network behind: the check failed, so take it all out again.
+    say("the check did not pass: removing the background job again")
+    sudo_self("_root-uninstall")
     return 1
 
 
