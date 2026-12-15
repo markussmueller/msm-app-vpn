@@ -1,0 +1,469 @@
+#!/usr/bin/python3
+"""msm-app-vpn: send only chosen Mac apps through NordVPN (WireGuard), the rest stays on the normal network.
+
+How: sing-box runs as a root LaunchDaemon with a TUN device. One routing rule matches the chosen apps by
+their path on disk and sends them to a userspace WireGuard link to NordVPN; everything else goes out the
+normal connection untouched. The NordVPN app itself stays disconnected.
+
+Commands (no admin rights): render, test-link, status, doctor
+Commands (ask for the admin password through sudo): install, uninstall, restart
+"""
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+NAME = "msm-app-vpn"
+LABEL = "msm.app-vpn"
+ROOT_DIR = "/Library/Application Support/msm-app-vpn"
+ROOT_BIN = ROOT_DIR + "/bin/sing-box"
+ROOT_PROBE = ROOT_DIR + "/bin/msm-app-vpn-probe"   # a second copy of sing-box, used only for `tools fetch`
+ROOT_CONFIG = ROOT_DIR + "/config.json"
+ROOT_PUBLIC = ROOT_DIR + "/installed.json"   # no secrets: apps, servers, hashes (world-readable)
+LOG_DIR = "/Library/Logs/msm-app-vpn"
+LOG = LOG_DIR + "/sing-box.log"
+PLIST = "/Library/LaunchDaemons/%s.plist" % LABEL
+SETTINGS = os.path.expanduser("~/.config/msm-app-vpn/settings.json")
+TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
+API = "https://api.nordvpn.com/v1"
+TUN4 = "172.19.0.1/30"
+TUN6 = "fdfe:dcba:9876::1/126"
+# Never enters the tunnel device at all: home network, Tailscale, link-local, multicast.
+EXCLUDE4 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4"]
+EXCLUDE6 = ["fc00::/7", "fe80::/10", "ff00::/8"]
+KEY_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+
+DEFAULT_SETTINGS = {
+    "country": "US",
+    "servers": 3,
+    "apps": ["/Applications/ChatGPT.app"],
+    # A command that prints the NordLynx private key, or "key_file": a file holding it (mode 600).
+    "key_command": [],
+    "key_file": "~/.config/msm-app-vpn/private-key",
+}
+
+
+class Stop(Exception):
+    pass
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    if os.path.exists(SETTINGS):
+        with open(SETTINGS) as f:
+            s.update(json.load(f))
+    apps = []
+    for a in s["apps"]:
+        a = os.path.realpath(os.path.expanduser(a)).rstrip("/")
+        if not a.endswith(".app") or not os.path.isdir(a):
+            raise Stop("not an app bundle: %s" % a)
+        apps.append(a)
+    if not apps:
+        raise Stop("no apps in %s" % SETTINGS)
+    s["apps"] = apps
+    return s
+
+
+def private_key(s):
+    if s.get("key_command"):
+        out = subprocess.run(s["key_command"], capture_output=True, text=True, timeout=60).stdout.strip()
+    else:
+        path = os.path.expanduser(s["key_file"])
+        if not os.path.exists(path):
+            raise Stop("no key: set key_command in %s or put the key in %s" % (SETTINGS, path))
+        if os.stat(path).st_mode & 0o077:
+            raise Stop("%s must be mode 600" % path)
+        out = open(path).read().strip()
+    if not KEY_RE.match(out):
+        raise Stop("the key source did not return a WireGuard private key")
+    return out
+
+
+def get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "msm-app-vpn"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def servers(s):
+    """The fastest WireGuard servers NordVPN recommends in the country right now."""
+    code = s["country"].upper()
+    country = next((c for c in get_json(API + "/servers/countries") if c["code"] == code), None)
+    if not country:
+        raise Stop("NordVPN has no country with code %s" % code)
+    q = urllib.parse.urlencode({
+        "filters[servers_technologies][identifier]": "wireguard_udp",
+        "filters[country_id]": country["id"], "limit": int(s["servers"])})
+    found = []
+    for srv in get_json(API + "/servers/recommendations?" + q):
+        tech = next((t for t in srv["technologies"] if t["identifier"] == "wireguard_udp"), None)
+        pub = next((m["value"] for m in (tech or {}).get("metadata", []) if m["name"] == "public_key"), None)
+        ip = srv.get("station", "")
+        if pub and KEY_RE.match(pub) and re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+            found.append({"hostname": srv["hostname"], "ip": ip, "public_key": pub})
+    if not found:
+        raise Stop("NordVPN returned no WireGuard server for %s" % code)
+    return found
+
+
+def has_global_ipv6():
+    out = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True).stdout
+    block = ""
+    for line in out.splitlines():
+        if not line.startswith("\t"):
+            block = line.split(":")[0]
+        m = re.match(r"\tinet6 ([0-9a-f:]+)", line)
+        if m and not block.startswith(("utun", "lo", "awdl", "llw", "bridge")):
+            first = int(m.group(1).split(":")[0] or "0", 16)
+            if 0x2000 <= first <= 0x3FFF:
+                return True
+    return False
+
+
+def app_regex(apps, probe=True):
+    rx = ["^" + re.escape(a) + "/" for a in apps]
+    if probe:
+        rx.append("^" + re.escape(ROOT_PROBE) + "$")
+    return rx
+
+
+def endpoints(key, srvs):
+    return [{
+        "type": "wireguard", "tag": "nord-%d" % (i + 1), "system": False, "mtu": 1420,
+        "address": ["10.5.0.2/32"], "private_key": key,
+        "peers": [{"address": srv["ip"], "port": 51820, "public_key": srv["public_key"],
+                   "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25}],
+    } for i, srv in enumerate(srvs)]
+
+
+def vpn_group(srvs):
+    return {"type": "urltest", "tag": "nord", "outbounds": ["nord-%d" % (i + 1) for i in range(len(srvs))],
+            "url": "https://www.gstatic.com/generate_204", "interval": "3m", "tolerance": 100}
+
+
+def build_config(s, key, srvs, ipv6):
+    """The daemon's config. Chosen apps -> NordVPN, or nothing (never the normal line); the rest -> direct."""
+    rx = app_regex(s["apps"])
+    return {
+        "log": {"level": "warn", "timestamp": True},
+        "inbounds": [{
+            "type": "tun", "tag": "tun-in",
+            "address": [TUN4] + ([TUN6] if ipv6 else []),
+            "mtu": 1400, "auto_route": True, "strict_route": False, "stack": "mixed",
+            "route_exclude_address": EXCLUDE4 + (EXCLUDE6 if ipv6 else []),
+        }],
+        "endpoints": endpoints(key, srvs),
+        "outbounds": [vpn_group(srvs), {"type": "direct", "tag": "direct"}],
+        "route": {
+            "auto_detect_interface": True,
+            "rules": [
+                # NordVPN's WireGuard is IPv4 only: refuse IPv6 for the chosen apps so they fall back to IPv4.
+                {"process_path_regex": rx, "ip_version": 6, "action": "reject"},
+                {"process_path_regex": rx, "action": "route", "outbound": "nord"},
+            ],
+            "final": "direct",
+        },
+    }
+
+
+def build_test_config(key, srvs, port):
+    """No TUN, no root: a local proxy on 127.0.0.1 that exits through the same NordVPN link."""
+    return {
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
+        "endpoints": endpoints(key, srvs),
+        "outbounds": [vpn_group(srvs), {"type": "direct", "tag": "direct"}],
+        "route": {"final": "nord"},
+    }
+
+
+def sing_box():
+    p = shutil.which("sing-box") or "/opt/homebrew/bin/sing-box"
+    if not os.path.exists(p):
+        raise Stop("sing-box is not installed (brew install sing-box)")
+    return os.path.realpath(p)
+
+
+def write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+
+
+def check_config(binary, path):
+    r = subprocess.run([binary, "check", "-c", path], capture_output=True, text=True)
+    if r.returncode:
+        raise Stop("sing-box rejects the config: %s" % (r.stderr.strip() or r.stdout.strip())[:400])
+
+
+def trace(proxy=None, probe=False, timeout=15):
+    """Where a request exits. probe=True asks from the probe binary, which the daemon treats as a chosen app."""
+    if probe:
+        cmd = [ROOT_PROBE, "tools", "fetch", TRACE]
+    else:
+        cmd = ["/usr/bin/curl", "-s", "-m", str(timeout)] + (["-x", proxy] if proxy else []) + [TRACE]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5, cwd="/").stdout
+    except subprocess.TimeoutExpired:
+        out = ""
+    d = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    return d.get("ip", ""), d.get("loc", "")
+
+
+def sha256(path):
+    return subprocess.run(["/usr/bin/shasum", "-a", "256", path], capture_output=True, text=True).stdout.split()[0]
+
+
+# ---- commands without admin rights
+
+def cmd_render(args):
+    s = load_settings()
+    srvs = servers(s)
+    cfg = build_config(s, "PRIVATE-KEY-NOT-SHOWN", srvs, has_global_ipv6())
+    say(json.dumps(cfg, indent=2))
+
+
+def cmd_test_link(args):
+    s = load_settings()
+    key, srvs, binary = private_key(s), servers(s), sing_box()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory() as d:
+        os.chmod(d, 0o700)
+        path = os.path.join(d, "test.json")
+        write_private(path, json.dumps(build_test_config(key, srvs, port)))
+        check_config(binary, path)
+        proc = subprocess.Popen([binary, "run", "-c", path, "-D", d], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            ip = loc = ""
+            for _ in range(8):
+                time.sleep(1.5)
+                ip, loc = trace(proxy="socks5h://127.0.0.1:%d" % port)
+                if loc:
+                    break
+            here = trace()
+            say("normal line: ip=%s loc=%s" % here)
+            say("NordVPN link (%s): ip=%s loc=%s" % (", ".join(x["hostname"] for x in srvs), ip or "-", loc or "-"))
+            if loc != s["country"].upper():
+                raise Stop("the link does not exit in %s" % s["country"].upper())
+            say("ok: the WireGuard link works without admin rights")
+        finally:
+            proc.terminate()
+            err = proc.communicate(timeout=10)[1]
+            if err.strip() and "--verbose" in args:
+                say(err.strip()[-1500:])
+
+
+def daemon_running():
+    r = subprocess.run(["/bin/launchctl", "print", "system/" + LABEL], capture_output=True, text=True)
+    return r.returncode == 0 and re.search(r"state = running", r.stdout) is not None
+
+
+def matching_processes(apps):
+    out = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True).stdout.splitlines()
+    return {a: sum(1 for p in out if p.startswith(a + "/")) for a in apps}
+
+
+def cmd_status(args):
+    if not os.path.exists(ROOT_PUBLIC):
+        say("not installed")
+        return 1
+    info = json.load(open(ROOT_PUBLIC))
+    running = daemon_running()
+    say("daemon: %s" % ("running" if running else "NOT running (chosen apps use the normal line)"))
+    here_ip, here_loc = trace()
+    say("everything else: ip=%s loc=%s" % (here_ip or "-", here_loc or "-"))
+    vpn_ip, vpn_loc = trace(probe=True) if os.path.exists(ROOT_PROBE) else ("", "")
+    say("chosen apps:     ip=%s loc=%s" % (vpn_ip or "-", vpn_loc or "-"))
+    for app, n in matching_processes(info["apps"]).items():
+        say("  %s: %s" % (os.path.basename(app), "%d running process(es) match the rule" % n if n else "not running"))
+    ok = running and vpn_loc == info["country"] and here_ip and here_ip != vpn_ip
+    if here_loc == info["country"] and info.get("home_country") != info["country"]:
+        say("warning: the normal line also exits in %s. Is the NordVPN app (or another VPN) connected?" % here_loc)
+        ok = False
+    say("ok" if ok else "NOT ok")
+    return 0 if ok else 1
+
+
+def cmd_doctor(args):
+    bad = []
+    if not os.path.exists(ROOT_PUBLIC):
+        say("not installed")
+        return 1
+    info = json.load(open(ROOT_PUBLIC))
+    for path, want in info["sha256"].items():
+        if path == ROOT_CONFIG:
+            continue   # root-only; its owner and mode are checked below
+        if not os.path.exists(path) or sha256(path) != want:
+            bad.append("changed since install: %s" % path)
+    for path, mode in ((ROOT_DIR, 0o755), (ROOT_DIR + "/bin", 0o755), (ROOT_BIN, 0o755), (ROOT_CONFIG, 0o600), (PLIST, 0o644)):
+        st = os.stat(path) if os.path.exists(path) else None
+        if not st or st.st_uid != 0 or (st.st_mode & 0o777) != mode:
+            bad.append("owner or mode wrong: %s" % path)
+    if has_global_ipv6() and not info.get("ipv6"):
+        bad.append("this Mac now has IPv6 but the install was made without it: reinstall, or the chosen apps can leak over IPv6")
+    if nordvpn_app_connected():
+        bad.append("the NordVPN app is connected: disconnect it, or the whole Mac is on the VPN")
+    if os.path.exists(LOG):
+        tail = open(LOG, errors="replace").read()[-4000:].strip().splitlines()[-5:]
+        if tail:
+            say("last log lines:\n  " + "\n  ".join(tail))
+    for b in bad:
+        say("problem: " + b)
+    say("ok" if not bad else "NOT ok")
+    return 0 if not bad else 1
+
+
+# ---- commands that need admin rights (they call sudo, which asks for the password)
+
+def sudo_self(*args):
+    return subprocess.call(["/usr/bin/sudo", "/usr/bin/python3", os.path.realpath(__file__)] + list(args))
+
+
+def nordvpn_app_connected():
+    r = subprocess.run(["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True).stdout
+    return re.search(r"\(Connect(ed|ing)\).*NordVPN", r) is not None
+
+
+def cmd_install(args):
+    s = load_settings()
+    if nordvpn_app_connected():
+        raise Stop("the NordVPN app is connected: disconnect it first, or the whole Mac stays on the VPN")
+    key, srvs, binary, ipv6 = private_key(s), servers(s), sing_box(), has_global_ipv6()
+    home_ip, home_loc = trace()
+    stage = tempfile.mkdtemp(prefix="msm-app-vpn-")
+    try:
+        write_private(os.path.join(stage, "config.json"), json.dumps(build_config(s, key, srvs, ipv6), indent=2))
+        check_config(binary, os.path.join(stage, "config.json"))
+        write_private(os.path.join(stage, "installed.json"), json.dumps({
+            "apps": s["apps"], "country": s["country"].upper(), "home_country": home_loc, "ipv6": ipv6,
+            "servers": [x["hostname"] for x in srvs], "sing_box_source": binary,
+            "installed": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
+        say("apps: " + ", ".join(os.path.basename(a) for a in s["apps"]))
+        say("servers: " + ", ".join(x["hostname"] for x in srvs))
+        say("asking for the admin password (sudo) to install the root background job …")
+        code = sudo_self("_root-install", stage)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    if code:
+        return code
+    for _ in range(10):
+        time.sleep(2)
+        if cmd_status([]) == 0:
+            return 0
+        say("… waiting for the link")
+    return 1
+
+
+def root_only():
+    if os.geteuid() != 0:
+        raise Stop("this step runs through sudo")
+
+
+def launchctl(*args):
+    return subprocess.run(["/bin/launchctl"] + list(args), capture_output=True, text=True)
+
+
+def cmd_root_install(args):
+    root_only()
+    stage = args[0]
+    info = json.load(open(os.path.join(stage, "installed.json")))
+    json.load(open(os.path.join(stage, "config.json")))
+    launchctl("bootout", "system/" + LABEL)
+    for d in (ROOT_DIR, ROOT_DIR + "/bin", ROOT_DIR + "/state", LOG_DIR):
+        os.makedirs(d, exist_ok=True)
+        os.chown(d, 0, 0)
+        os.chmod(d, 0o755)
+    for src, dst, mode in ((info["sing_box_source"], ROOT_BIN, 0o755), (info["sing_box_source"], ROOT_PROBE, 0o755),
+                           (os.path.join(stage, "config.json"), ROOT_CONFIG, 0o600)):
+        tmp = dst + ".new"
+        shutil.copyfile(src, tmp)
+        os.chown(tmp, 0, 0)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    check_config(ROOT_BIN, ROOT_CONFIG)
+    plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>%s</string>
+  <key>ProgramArguments</key><array>
+    <string>%s</string><string>run</string><string>-c</string><string>%s</string><string>-D</string><string>%s/state</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>%s</string>
+  <key>StandardErrorPath</key><string>%s</string>
+</dict></plist>
+""" % (LABEL, ROOT_BIN, ROOT_CONFIG, ROOT_DIR, LOG, LOG)
+    with open(PLIST + ".new", "w") as f:
+        f.write(plist)
+    os.chown(PLIST + ".new", 0, 0)
+    os.chmod(PLIST + ".new", 0o644)
+    os.replace(PLIST + ".new", PLIST)
+    open(LOG, "a").close()
+    os.chmod(LOG, 0o644)
+    info["sha256"] = {p: sha256(p) for p in (ROOT_BIN, ROOT_PROBE, ROOT_CONFIG, PLIST)}
+    with open(ROOT_PUBLIC + ".new", "w") as f:
+        json.dump(info, f, indent=2)
+    os.chmod(ROOT_PUBLIC + ".new", 0o644)
+    os.replace(ROOT_PUBLIC + ".new", ROOT_PUBLIC)
+    r = launchctl("bootstrap", "system", PLIST)
+    if r.returncode:
+        raise Stop("launchctl bootstrap failed: %s" % r.stderr.strip())
+    say("installed and started: %s" % LABEL)
+
+
+def cmd_root_uninstall(args):
+    root_only()
+    launchctl("bootout", "system/" + LABEL)
+    for p in (PLIST,):
+        if os.path.exists(p):
+            os.remove(p)
+    shutil.rmtree(ROOT_DIR, ignore_errors=True)
+    shutil.rmtree(LOG_DIR, ignore_errors=True)
+    say("removed: the background job, its files and its log")
+
+
+def cmd_root_restart(args):
+    root_only()
+    r = launchctl("kickstart", "-k", "system/" + LABEL)
+    if r.returncode:
+        raise Stop("launchctl kickstart failed: %s" % r.stderr.strip())
+    say("restarted")
+
+
+COMMANDS = {
+    "render": cmd_render, "test-link": cmd_test_link, "status": cmd_status, "doctor": cmd_doctor,
+    "install": cmd_install,
+    "uninstall": lambda a: sudo_self("_root-uninstall"),
+    "restart": lambda a: sudo_self("_root-restart"),
+    "_root-install": cmd_root_install, "_root-uninstall": cmd_root_uninstall, "_root-restart": cmd_root_restart,
+}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        say("usage: %s render | test-link | install | status | doctor | restart | uninstall" % NAME)
+        return 64
+    try:
+        return COMMANDS[sys.argv[1]](sys.argv[2:]) or 0
+    except Stop as e:
+        say("STOP %s" % e)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
