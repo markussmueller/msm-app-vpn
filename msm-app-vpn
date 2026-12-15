@@ -3,13 +3,15 @@
 
 How: sing-box runs as a root LaunchDaemon with a TUN device. One routing rule matches the chosen apps by
 their path on disk and sends them to a userspace WireGuard link to NordVPN; everything else goes out the
-normal connection untouched. The NordVPN app itself stays disconnected.
+normal connection untouched. The NordVPN app itself stays disconnected; while it is connected (the whole Mac on
+the VPN), the switch job keeps the VPN job out («paused») and starts it again when the app disconnects.
 
 Commands (no admin rights): render, test-link, status [--json | --line], doctor, on, off, print-jobs
 Commands (ask for the admin password through sudo): install, uninstall, restart
 
 `off` and `on` need no password: they only create or remove one flag file in a folder the installing user
-owns. A second root job (msm.app-vpn-switch) watches that folder and stops or starts the VPN job to match.
+owns. A second root job (msm.app-vpn-switch) watches that folder and the NordVPN app's state, and stops or starts
+the VPN job to match.
 """
 import json
 import os
@@ -42,6 +44,20 @@ SWITCH_SCRIPT = ROOT_DIR + "/bin/msm-app-vpn-switch"
 SWITCH_DIR = ROOT_DIR + "/switch"   # owned by the installing user, mode 755; nothing else in it is read
 FLAG = SWITCH_DIR + "/off"
 SWITCH_WAIT = 20   # seconds `on` and `off` wait for the job to follow
+# While the NordVPN app's own tunnel is up, the whole Mac is on the VPN and the switch keeps the VPN job out
+# («paused»). Its tunnel counts as up from Connecting until it is fully Disconnected: App VPN steps aside before
+# NordVPN takes the routes and comes back only once NordVPN has let them go. Every protocol of the NordVPN app
+# (NordLynx, OpenVPN, IKEv2) is a network extension service that `scutil --nc list` shows with "NordVPN" in its
+# name or bundle id; the list comes from the system's network configuration, so root sees what the user sees.
+SCUTIL = "/usr/sbin/scutil"
+NORD_ACTIVE = ("Connecting", "Connected", "Reasserting", "Disconnecting")
+NORD_RE = r"\((%s)\).*nordvpn" % "|".join(NORD_ACTIVE)   # one line of `scutil --nc list`, case ignored
+# The switch runs on a change of the flag folder, of the DNS setup (a VPN connecting or disconnecting changes it
+# when it is the default resolver) and of the network extension cache (written when a VPN connects), and every
+# SWITCH_INTERVAL seconds: a run that changes nothing costs one `scutil --nc list` and one `launchctl print`.
+SWITCH_WATCH = ["/private/var/run/resolv.conf", "/Library/Preferences/com.apple.networkextension.cache.plist"]
+SWITCH_INTERVAL = 10
+SWITCH_SETTLE = 2   # seconds NordVPN must stay disconnected before the VPN job starts again
 SETTINGS = os.path.expanduser("~/.config/msm-app-vpn/settings.json")
 TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
 API = "https://api.nordvpn.com/v1"
@@ -258,58 +274,95 @@ def daemon_plist():
 
 def switch_plist():
     """Runs the switch script at load (so the state follows the flag after a restart), on every change of the
-    flag folder, and every 5 minutes as a safety net for a missed event."""
+    flag folder or of the network (SWITCH_WATCH), and every SWITCH_INTERVAL seconds, which also catches the
+    NordVPN app connecting or disconnecting when no watched file changes."""
+    watch = "".join("<string>%s</string>" % p for p in [SWITCH_DIR] + SWITCH_WATCH)
     return """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>%s</string>
   <key>ProgramArguments</key><array><string>/bin/sh</string><string>%s</string></array>
-  <key>WatchPaths</key><array><string>%s</string></array>
+  <key>WatchPaths</key><array>%s</array>
   <key>RunAtLoad</key><true/>
-  <key>StartInterval</key><integer>300</integer>
+  <key>StartInterval</key><integer>%d</integer>
   <key>ThrottleInterval</key><integer>2</integer>
   <key>StandardOutPath</key><string>%s/switch.log</string>
   <key>StandardErrorPath</key><string>%s/switch.log</string>
 </dict></plist>
-""" % (SWITCH_LABEL, SWITCH_SCRIPT, SWITCH_DIR, LOG_DIR, LOG_DIR)
+""" % (SWITCH_LABEL, SWITCH_SCRIPT, watch, SWITCH_INTERVAL, LOG_DIR, LOG_DIR)
 
 
-def switch_script(flag=FLAG, plist=PLIST, label=LABEL, launchctl="/bin/launchctl"):
+def switch_script(flag=FLAG, plist=PLIST, label=LABEL, launchctl="/bin/launchctl", scutil=SCUTIL,
+                  settle=SWITCH_SETTLE):
     """The root switch, as /bin/sh. Everything it uses is fixed in the text at install; it reads nothing from the
-    user's folder but whether `flag` is a regular file (a symlink, folder or anything else counts as absent).
-    It always converges to the flag's state, so a missed or merged launchd event never leaves the wrong state.
-    The arguments exist for the test, which runs it against a temporary folder and a fake launchctl."""
+    user's folder but whether `flag` is a regular file (a symlink, folder or anything else counts as absent), and
+    nothing else but the status column of `scutil --nc list`, which it only matches, never runs or interpolates.
+    It always converges to the wanted state, so a missed or merged launchd event never leaves the wrong state.
+    The arguments exist for the test, which runs it against a temporary folder, a fake launchctl and a fake
+    scutil; the installed copy has the real paths baked in and takes no input."""
     if not re.match(r"^[A-Za-z0-9.-]+$", label):
         raise Stop("unsafe label for the switch script: %r" % label)
-    for v in (flag, plist, launchctl):
+    for v in (flag, plist, launchctl, scutil):
         if not v.startswith("/") or re.search(r"['\\\n$`\"]", v):
             raise Stop("unsafe path for the switch script: %r" % v)
+    if not isinstance(settle, int) or isinstance(settle, bool) or not 0 <= settle <= 30:
+        raise Stop("settle must be 0 to 30 seconds")
     return """#!/bin/sh
 # msm-app-vpn switch (installed by msm-app-vpn, root-owned; do not edit, `msm-app-vpn doctor` checks its hash).
-# While FLAG is a regular file the VPN job is booted out and disabled, so it stays off after a restart;
-# otherwise it is enabled and started. Nothing else is read from the flag's folder.
+# Three states:
+#   off     FLAG is a regular file: the VPN job is booted out and disabled, so it stays off after a restart.
+#   paused  no FLAG, but the NordVPN app's tunnel is up (Connecting to Disconnecting): the job is booted out,
+#           never disabled, and starts again once NordVPN has been disconnected for SETTLE seconds.
+#   on      otherwise: the job is enabled and started.
+# Nothing else is read from the flag's folder.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 FLAG='%s'
 PLIST='%s'
-SERVICE='system/%s'
+LABEL='%s'
+SERVICE="system/$LABEL"
 LAUNCHCTL='%s'
+SCUTIL='%s'
+SETTLE=%d
 
-want() { if [ -f "$FLAG" ] && [ ! -L "$FLAG" ]; then echo off; else echo on; fi; }
+nordvpn() { "$SCUTIL" --nc list 2>/dev/null | grep -iqE '%s'; }
+want() {
+  if [ -f "$FLAG" ] && [ ! -L "$FLAG" ]; then echo off
+  elif nordvpn; then echo paused
+  else echo on
+  fi
+}
 loaded() { "$LAUNCHCTL" print "$SERVICE" >/dev/null 2>&1; }
+disabled() { "$LAUNCHCTL" print-disabled system 2>/dev/null | grep -qF "\\"$LABEL\\" => disabled"; }
+stamp() { date '+%%F %%T'; }
 
 converge() {
-  if [ "$1" = off ]; then
+  case "$1" in
+  off)
     if loaded; then
       "$LAUNCHCTL" disable "$SERVICE"
-      "$LAUNCHCTL" bootout "$SERVICE" && echo "$(date '+%%F %%T') switched off"
+      "$LAUNCHCTL" bootout "$SERVICE" && echo "$(stamp) switched off"
+    elif ! disabled; then
+      "$LAUNCHCTL" disable "$SERVICE"   # switched off while paused: off stays off after a restart
     fi
-  else
+    ;;
+  paused)
+    if loaded; then
+      "$LAUNCHCTL" bootout "$SERVICE" && echo "$(stamp) paused: the NordVPN app is connected"
+    elif disabled; then
+      "$LAUNCHCTL" enable "$SERVICE"   # switched on while paused: on is on again after a restart
+    fi
+    ;;
+  on)
     if ! loaded && [ -f "$PLIST" ] && [ ! -L "$PLIST" ]; then
+      # Not on a passing Disconnected: NordVPN reconnecting right away would start and stop the job at once.
+      sleep "$SETTLE"
+      [ "$(want)" = on ] || return 0
       "$LAUNCHCTL" enable "$SERVICE"
-      "$LAUNCHCTL" bootstrap system "$PLIST" && echo "$(date '+%%F %%T') switched on"
+      "$LAUNCHCTL" bootstrap system "$PLIST" && echo "$(stamp) switched on"
     fi
-  fi
+    ;;
+  esac
 }
 
 # Act, then look again: a flip during the slow bootout or bootstrap is caught here, not left to the next event.
@@ -323,7 +376,7 @@ while [ $n -lt 5 ]; do
   n=$((n + 1))
 done
 exit 0
-""" % (flag, plist, label, launchctl)
+""" % (flag, plist, label, launchctl, scutil, settle, NORD_RE)
 
 
 def lstat_kind(path):
@@ -398,13 +451,24 @@ def app_names(apps):
     return [re.sub(r"\.app$", "", os.path.basename(a)) for a in apps]
 
 
+NORD_LINE = "NordVPN app is connected, whole Mac on the VPN"
+
+
 def gather():
-    """Everything `status` reports, as data. state: on | off | broken | not-installed."""
+    """Everything `status` reports, as data. state: on | off | paused | broken | not-installed.
+    paused: switched on, but the NordVPN app is connected, so the switch keeps the VPN job out."""
     if not os.path.exists(ROOT_PUBLIC):
         return {"state": "not-installed", "line": "Not installed", "problem": "not installed"}
     info = json.load(open(ROOT_PUBLIC))
     switched_off = lstat_kind(FLAG) == "file"
+    nord = nordvpn_app_connected()
+    paused = nord and not switched_off
     loaded = daemon_loaded()
+    if paused and loaded:   # NordVPN just connected: the switch follows within seconds
+        deadline = time.time() + SWITCH_INTERVAL + SWITCH_SETTLE
+        while loaded and time.time() < deadline:
+            time.sleep(0.5)
+            loaded = daemon_loaded()
     running = loaded and daemon_running()
     here_ip, here_loc = trace()
     vpn_ip, vpn_loc = ("", "")
@@ -417,10 +481,14 @@ def gather():
     problem = None
     if not v4:
         problem = "IPv4 on the normal line fails"
-    elif here_loc == country and info.get("home_country") != country:
+    elif not nord and here_loc == country and info.get("home_country") != country:
         problem = "the normal line also exits in %s. Another VPN on?" % here_loc
     elif switched_off and loaded:
         problem = "still on after switching off"
+    elif paused and loaded:
+        problem = "still on while the NordVPN app is connected"
+    elif paused:
+        pass
     elif not switched_off and not running:
         problem = "the job is not running"
     elif not switched_off and not vpn_loc:
@@ -432,12 +500,14 @@ def gather():
     if problem:
         state, line = "broken", "Problem · " + problem
     elif switched_off:
-        state, line = "off", "Off · all apps on the normal line"
+        state, line = "off", "Off · " + (NORD_LINE if nord else "all apps on the normal line")
+    elif paused:
+        state, line = "paused", "Paused · " + NORD_LINE
     else:
         state, line = "on", "On · %s exit in %s" % (", ".join(names), country)
     return {
-        "state": state, "line": line, "problem": problem, "switched_off": switched_off,
-        "switch": switch_installed(info), "running": running, "apps": names, "app_paths": info["apps"],
+        "state": state, "line": line, "problem": problem, "switched_off": switched_off, "paused": paused,
+        "nordvpn_app": nord, "switch": switch_installed(info), "running": running, "apps": names, "app_paths": info["apps"],
         "country": country, "chosen_apps": {"ip": vpn_ip, "loc": vpn_loc},
         "normal_line": {"ip": here_ip, "loc": here_loc}, "ipv4_ok": v4,
         "processes": {os.path.basename(a): n for a, n in matching_processes(info["apps"]).items()},
@@ -446,7 +516,7 @@ def gather():
 
 def cmd_status(args):
     g = gather()
-    ok = g["state"] in ("on", "off")
+    ok = g["state"] in ("on", "off", "paused")
     if "--json" in args:
         say(json.dumps(g, indent=2))
         return 0 if ok else 1
@@ -458,11 +528,18 @@ def cmd_status(args):
         return 1
     if g["switched_off"]:
         say("daemon: %s" % ("off (switched off)" if not g["running"] else "still running after switching off"))
+    elif g["paused"]:
+        say("daemon: %s" % ("paused: the NordVPN app is connected; starts again when it disconnects"
+                            if not g["running"] else "still running while the NordVPN app is connected"))
     else:
         say("daemon: %s" % ("running" if g["running"] else "NOT running (chosen apps use the normal line)"))
     say("everything else: ip=%s loc=%s" % (g["normal_line"]["ip"] or "-", g["normal_line"]["loc"] or "-"))
-    say("chosen apps:     ip=%s loc=%s" % (g["chosen_apps"]["ip"] or "-", g["chosen_apps"]["loc"] or "-")
-        if not g["switched_off"] else "chosen apps:     on the normal line (switched off)")
+    if g["switched_off"] or g["paused"]:
+        say("chosen apps:     with everything else (%s)" % ("switched off" if g["switched_off"] else "paused"))
+    else:
+        say("chosen apps:     ip=%s loc=%s" % (g["chosen_apps"]["ip"] or "-", g["chosen_apps"]["loc"] or "-"))
+    if g["nordvpn_app"]:
+        say("NordVPN app:     connected, the whole Mac goes through it")
     for app, n in g["processes"].items():
         say("  %s: %s" % (app, "%d running process(es) match the rule" % n if n else "not running"))
     say("everything else, IPv4 TCP: %s" % ("works" if g["ipv4_ok"] else "FAILS"))
@@ -497,6 +574,9 @@ def switch(off):
         os.close(fd)
     elif not off and lstat_kind(FLAG) == "file":
         os.unlink(FLAG)
+    if not off and nordvpn_app_connected():
+        say("On: paused while the NordVPN app is connected; starts when it disconnects")
+        return 0
     deadline = time.time() + SWITCH_WAIT
     if off:
         while time.time() < deadline and daemon_loaded():
@@ -560,7 +640,13 @@ def cmd_doctor(args):
     if has_global_ipv6() and not info.get("ipv6"):
         bad.append("this Mac now has IPv6 but the install was made without it: reinstall, or the chosen apps can leak over IPv6")
     if nordvpn_app_connected():
-        bad.append("the NordVPN app is connected: disconnect it, or the whole Mac is on the VPN")
+        if lstat_kind(FLAG) == "file" or not info.get("switch_uid"):
+            say("NordVPN app: connected, the whole Mac goes through it")
+        else:
+            say("NordVPN app: connected, App VPN is paused until it disconnects")
+        if daemon_loaded():
+            bad.append("the NordVPN app is connected while the job runs: two tunnels fight over the routes"
+                       + ("" if info.get("switch_uid") else "; install again to pause App VPN automatically"))
     if os.path.exists(LOG):
         tail = open(LOG, errors="replace").read()[-4000:].strip().splitlines()[-5:]
         if tail:
@@ -578,8 +664,9 @@ def sudo_self(*args):
 
 
 def nordvpn_app_connected():
-    r = subprocess.run(["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True).stdout
-    return re.search(r"\(Connect(ed|ing)\).*NordVPN", r) is not None
+    """The NordVPN app's tunnel is up, by the same test the root switch uses (NORD_RE)."""
+    r = subprocess.run([SCUTIL, "--nc", "list"], capture_output=True, text=True).stdout
+    return any(re.search(NORD_RE, line, re.I) for line in r.splitlines())
 
 
 def cmd_install(args):
@@ -719,6 +806,8 @@ def cmd_root_restart(args):
     root_only()
     if lstat_kind(FLAG) == "file":
         raise Stop("switched off: msm-app-vpn on starts it")
+    if nordvpn_app_connected():
+        raise Stop("paused while the NordVPN app is connected: it starts when NordVPN disconnects")
     r = launchctl("kickstart", "-k", "system/" + LABEL)
     if r.returncode:
         raise Stop("launchctl kickstart failed: %s" % r.stderr.strip())
